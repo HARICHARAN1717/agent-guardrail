@@ -5,5 +5,7 @@ sqlalchemy
 psycopg2-binary
 redis
 python-dotenv
+web3
+eth-abi
 pytest
 httpx

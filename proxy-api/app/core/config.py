@@ -35,6 +35,12 @@ class Settings:
     database_url: str
     redis_url: str
     proxy_port: int
+    simulator_provider: str
+    anvil_rpc_url: str
+    simulator_timeout_seconds: float
+    tenderly_access_key: str
+    tenderly_account: str
+    tenderly_project: str
 
 
 @lru_cache(maxsize=1)
@@ -45,4 +51,10 @@ def get_settings() -> Settings:
         database_url=_require_env("DATABASE_URL"),
         redis_url=_require_env("REDIS_URL"),
         proxy_port=int(os.getenv("PROXY_PORT", "8000")),
+        simulator_provider=os.getenv("SIMULATOR_PROVIDER", "anvil").strip().lower(),
+        anvil_rpc_url=os.getenv("ANVIL_RPC_URL", "http://localhost:8545").strip(),
+        simulator_timeout_seconds=float(os.getenv("SIMULATOR_TIMEOUT_SECONDS", "5.0")),
+        tenderly_access_key=os.getenv("TENDERLY_ACCESS_KEY", "").strip(),
+        tenderly_account=os.getenv("TENDERLY_ACCOUNT", "").strip(),
+        tenderly_project=os.getenv("TENDERLY_PROJECT", "").strip(),
     )

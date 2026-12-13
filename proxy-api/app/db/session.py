@@ -4,7 +4,7 @@ from collections.abc import Generator
 from functools import lru_cache
 
 import redis
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
@@ -41,8 +41,22 @@ def get_redis_client() -> redis.Redis:
 
 
 def init_db() -> None:
-    """Create database tables if they do not already exist."""
-    Base.metadata.create_all(bind=get_engine())
+    """Create database tables and ensure Phase 2 audit columns exist."""
+    engine = get_engine()
+    Base.metadata.create_all(bind=engine)
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "ALTER TABLE audit_logs "
+                "ADD COLUMN IF NOT EXISTS simulation_status VARCHAR(16) NOT NULL DEFAULT 'SKIPPED'"
+            )
+        )
+        conn.execute(
+            text(
+                "ALTER TABLE audit_logs "
+                "ADD COLUMN IF NOT EXISTS simulation_summary JSON"
+            )
+        )
 
 
 def get_db() -> Generator[Session, None, None]:

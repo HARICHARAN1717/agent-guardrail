@@ -77,10 +77,18 @@ class EvaluateIntentRequest(BaseModel):
 
     agent_id: str = Field(..., min_length=1, max_length=128)
     chain_id: int = Field(..., gt=0)
+    from_address: str | None = None
     to: str
     value_usd: Decimal = Field(..., ge=Decimal("0"))
     data: str = "0x"
     reasoning: str
+
+    @field_validator("from_address")
+    @classmethod
+    def _validate_from_address(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_and_normalize_address(value)
 
     @field_validator("to")
     @classmethod

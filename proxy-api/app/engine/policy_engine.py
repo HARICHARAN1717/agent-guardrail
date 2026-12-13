@@ -1,14 +1,18 @@
-"""Deterministic fail-closed policy engine for AI agent transaction intents."""
+"""Deterministic fail-closed policy engine and Phase 2 simulation pipeline."""
 
 import time
 import uuid
 from decimal import Decimal
+from typing import Any
 
 import redis
 from sqlalchemy.orm import Session
 
 from app.db.models import AgentPolicy, AuditLog
 from app.schemas import EvaluateIntentRequest, EvaluateIntentResponse
+from app.simulator import get_simulator
+from app.simulator.base import SimulationUnavailableError, TransactionSimulator
+from app.simulator.detectors import evaluate_simulation
 
 _DAILY_WINDOW_SECONDS = 86_400
 _DAILY_WINDOW_MS = _DAILY_WINDOW_SECONDS * 1000
@@ -36,6 +40,8 @@ def _persist_audit_log(
     intent: EvaluateIntentRequest,
     decision: str,
     reason: str,
+    simulation_status: str,
+    simulation_summary: dict[str, Any] | None,
 ) -> AuditLog:
     """Append an immutable evaluation record to audit_logs and commit."""
     entry = AuditLog(
@@ -47,6 +53,8 @@ def _persist_audit_log(
         reasoning=intent.reasoning,
         decision=decision,
         reason=reason,
+        simulation_status=simulation_status,
+        simulation_summary=simulation_summary,
     )
     db.add(entry)
     db.commit()
@@ -55,22 +63,33 @@ def _persist_audit_log(
 
 
 class PolicyEngine:
-    """Evaluates transaction intents in strict fail-closed order."""
+    """Evaluates transaction intents through Phase 1 rules and Phase 2 simulation."""
 
     def evaluate_intent(
         self,
         intent: EvaluateIntentRequest,
         db: Session,
         redis_client: redis.Redis,
+        simulator: TransactionSimulator | None = None,
     ) -> EvaluateIntentResponse:
-        """Evaluate an intent against all policy rules and persist an audit log."""
+        """Evaluate an intent in strict fail-closed order and persist an audit log."""
         policy = db.get(AgentPolicy, intent.agent_id)
         if policy is None:
-            return self._block(db, intent, "No policy configured for agent")
+            return self._block(
+                db,
+                intent,
+                "No policy configured for agent",
+                simulation_status="SKIPPED",
+            )
 
         # 1. Kill-Switch / Freeze Check
         if policy.is_frozen or bool(redis_client.get(freeze_key(intent.agent_id))):
-            return self._block(db, intent, "Kill-switch active: agent is frozen")
+            return self._block(
+                db,
+                intent,
+                "Kill-switch active: agent is frozen",
+                simulation_status="SKIPPED",
+            )
 
         # 2. Allowlist Validation (target contract & 4-byte ABI selector)
         target = intent.to.lower()
@@ -80,6 +99,7 @@ class PolicyEngine:
                 db,
                 intent,
                 f"Target contract {target} is not in allowed_contracts",
+                simulation_status="SKIPPED",
             )
 
         calldata = intent.data.lower()
@@ -89,6 +109,7 @@ class PolicyEngine:
                     db,
                     intent,
                     "Invalid calldata: missing 4-byte ABI function selector",
+                    simulation_status="SKIPPED",
                 )
             selector = calldata[:10]
             allowed_selectors = {s.lower() for s in (policy.allowed_selectors or [])}
@@ -97,6 +118,7 @@ class PolicyEngine:
                     db,
                     intent,
                     f"ABI function selector {selector} is not in allowed_selectors",
+                    simulation_status="SKIPPED",
                 )
 
         # 3. Per-Transaction Spend Cap
@@ -106,6 +128,7 @@ class PolicyEngine:
                 db,
                 intent,
                 f"Transaction value ${intent.value_usd} exceeds per-transaction cap of ${max_tx_usd}",
+                simulation_status="SKIPPED",
             )
 
         # 4. Rolling 24-Hour Spend Cap
@@ -124,6 +147,7 @@ class PolicyEngine:
                 db,
                 intent,
                 f"Cumulative 24h spend ${projected_spend} exceeds daily cap of ${max_daily_usd}",
+                simulation_status="SKIPPED",
             )
 
         # 5. Velocity Circuit Breaker (60-second sliding window)
@@ -145,20 +169,64 @@ class PolicyEngine:
                     f"Velocity circuit breaker triggered "
                     f"({attempt_count} > {policy.max_tx_per_minute} tx/min); agent frozen"
                 ),
+                simulation_status="SKIPPED",
             )
 
-        # 6. Approved: record USD spend in rolling 24h window and persist ALLOW audit log
+        # 6. Phase 2: Pre-Execution Transaction Simulation & Exploit Detection
+        active_simulator = simulator if simulator is not None else get_simulator()
+        try:
+            sim_result = active_simulator.simulate(intent)
+        except SimulationUnavailableError as exc:
+            return self._block(
+                db,
+                intent,
+                "SIMULATION_UNAVAILABLE",
+                simulation_status="ERROR",
+                simulation_summary={"error": str(exc)},
+            )
+        except Exception as exc:
+            return self._block(
+                db,
+                intent,
+                "SIMULATION_UNAVAILABLE",
+                simulation_status="ERROR",
+                simulation_summary={"error": f"Unexpected simulator error: {exc}"},
+            )
+
+        sim_passed, sim_reason = evaluate_simulation(intent, policy, sim_result)
+        sim_summary = sim_result.to_summary()
+        if not sim_passed:
+            return self._block(
+                db,
+                intent,
+                sim_reason,
+                simulation_status="BLOCKED",
+                simulation_summary=sim_summary,
+            )
+
+        # 7. Approved: record USD spend in rolling 24h window and persist ALLOW audit log
         redis_client.zadd(s_key, {f"{uuid.uuid4()}:{intent.value_usd}": now_ms})
         redis_client.expire(s_key, _DAILY_WINDOW_SECONDS)
-        return self._allow(db, intent, "All policy checks passed")
+        return self._allow(
+            db,
+            intent,
+            sim_reason,
+            simulation_status="PASSED",
+            simulation_summary=sim_summary,
+        )
 
     def _allow(
         self,
         db: Session,
         intent: EvaluateIntentRequest,
         reason: str,
+        *,
+        simulation_status: str,
+        simulation_summary: dict[str, Any] | None = None,
     ) -> EvaluateIntentResponse:
-        entry = _persist_audit_log(db, intent, "ALLOW", reason)
+        entry = _persist_audit_log(
+            db, intent, "ALLOW", reason, simulation_status, simulation_summary
+        )
         return EvaluateIntentResponse(decision="ALLOW", reason=reason, audit_id=entry.id)
 
     def _block(
@@ -166,6 +234,11 @@ class PolicyEngine:
         db: Session,
         intent: EvaluateIntentRequest,
         reason: str,
+        *,
+        simulation_status: str,
+        simulation_summary: dict[str, Any] | None = None,
     ) -> EvaluateIntentResponse:
-        entry = _persist_audit_log(db, intent, "BLOCK", reason)
+        entry = _persist_audit_log(
+            db, intent, "BLOCK", reason, simulation_status, simulation_summary
+        )
         return EvaluateIntentResponse(decision="BLOCK", reason=reason, audit_id=entry.id)

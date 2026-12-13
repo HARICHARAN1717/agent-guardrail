@@ -10,6 +10,9 @@ from app.db.models import AgentPolicy, AuditLog
 from app.db.session import get_redis_client, get_session_factory, init_db
 from app.engine.policy_engine import freeze_key, spend_key, velocity_key
 from app.main import app
+from app.schemas import EvaluateIntentRequest
+from app.simulator import get_simulator
+from app.simulator.base import SimulationResult, TransactionSimulator
 
 APPROVED_CONTRACT = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
 UNAPPROVED_CONTRACT = "0x1111111111111111111111111111111111111111"
@@ -27,12 +30,23 @@ UNAPPROVED_CALLDATA = (
 )
 
 
+class _PassingStubSimulator(TransactionSimulator):
+    """Lightweight passing simulator so Phase 1 tests remain isolated from RPC."""
+
+    def simulate(self, intent: EvaluateIntentRequest) -> SimulationResult:
+        return SimulationResult(success=True, gas_used=21000)
+
+
 @pytest.fixture(scope="module")
 def client() -> Generator[TestClient, None, None]:
     """Ensure DB tables exist and provide a FastAPI TestClient."""
     init_db()
-    with TestClient(app) as test_client:
-        yield test_client
+    app.dependency_overrides[get_simulator] = lambda: _PassingStubSimulator()
+    try:
+        with TestClient(app) as test_client:
+            yield test_client
+    finally:
+        app.dependency_overrides.pop(get_simulator, None)
 
 
 @pytest.fixture()
@@ -124,7 +138,7 @@ def test_valid_intent_allowed(client: TestClient, agent_id: str) -> None:
     assert resp.status_code == 200
     body = resp.json()
     assert body["decision"] == "ALLOW"
-    assert body["reason"] == "All policy checks passed"
+    assert body["reason"] == "All policy and simulation checks passed"
 
     audit = _get_audit_log(body["audit_id"])
     assert audit.agent_id == agent_id
@@ -135,6 +149,7 @@ def test_valid_intent_allowed(client: TestClient, agent_id: str) -> None:
     assert audit.reasoning == "Pay vendor invoice #104"
     assert audit.decision == "ALLOW"
     assert audit.reason == body["reason"]
+    assert audit.simulation_status == "PASSED"
 
 
 def test_unapproved_contract_blocked(client: TestClient, agent_id: str) -> None:
@@ -161,6 +176,7 @@ def test_unapproved_contract_blocked(client: TestClient, agent_id: str) -> None:
     assert audit.decision == "BLOCK"
     assert audit.to_address == UNAPPROVED_CONTRACT.lower()
     assert audit.reason == body["reason"]
+    assert audit.simulation_status == "SKIPPED"
 
 
 def test_unapproved_selector_blocked(client: TestClient, agent_id: str) -> None:

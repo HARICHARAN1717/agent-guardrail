@@ -3,6 +3,7 @@
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
+from typing import Any
 
 from sqlalchemy import Boolean, DateTime, Integer, JSON, Numeric, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -55,3 +56,9 @@ class AuditLog(Base):
     reasoning: Mapped[str] = mapped_column(Text, nullable=False)
     decision: Mapped[str] = mapped_column(String(16), nullable=False)
     reason: Mapped[str] = mapped_column(Text, nullable=False)
+    simulation_status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="SKIPPED"
+    )
+    simulation_summary: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON, nullable=True
+    )
