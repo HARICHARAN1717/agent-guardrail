@@ -114,3 +114,39 @@ class EvaluateIntentResponse(BaseModel):
     decision: Literal["ALLOW", "BLOCK"]
     reason: str
     audit_id: str
+
+
+class ExecuteIntentRequest(EvaluateIntentRequest):
+    """Request payload for gated evaluation and key-isolated transaction signing."""
+
+    vault_address: str | None = None
+    value_wei: int = Field(default=0, ge=0)
+    nonce: int = Field(default=0, ge=0)
+    gas_limit: int = Field(default=210_000, gt=0)
+    max_fee_per_gas_wei: int = Field(default=1_000_000_000, gt=0)
+    max_priority_fee_per_gas_wei: int = Field(default=100_000_000, ge=0)
+
+    @field_validator("vault_address")
+    @classmethod
+    def _validate_vault_address(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_and_normalize_address(value)
+
+
+class SignedTxSchema(BaseModel):
+    """Signed transaction payload returned only after Phase 1 and Phase 2 ALLOW."""
+
+    raw_transaction: str
+    tx_hash: str
+    signer_address: str
+    provider: str
+
+
+class ExecuteIntentResponse(BaseModel):
+    """Execution gate response combining audit decision and optional signed tx."""
+
+    decision: Literal["ALLOW", "BLOCK"]
+    reason: str
+    audit_id: str
+    signed_tx: SignedTxSchema | None = None

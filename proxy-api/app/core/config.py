@@ -41,6 +41,12 @@ class Settings:
     tenderly_access_key: str
     tenderly_account: str
     tenderly_project: str
+    signer_provider: str
+    aws_kms_key_id: str
+    aws_region: str
+    turnkey_organization_id: str
+    turnkey_api_public_key: str
+    turnkey_sign_with: str
 
 
 @lru_cache(maxsize=1)
@@ -57,4 +63,10 @@ def get_settings() -> Settings:
         tenderly_access_key=os.getenv("TENDERLY_ACCESS_KEY", "").strip(),
         tenderly_account=os.getenv("TENDERLY_ACCOUNT", "").strip(),
         tenderly_project=os.getenv("TENDERLY_PROJECT", "").strip(),
+        signer_provider=os.getenv("SIGNER_PROVIDER", "local_ephemeral").strip().lower(),
+        aws_kms_key_id=os.getenv("AWS_KMS_KEY_ID", "").strip(),
+        aws_region=os.getenv("AWS_REGION", "").strip(),
+        turnkey_organization_id=os.getenv("TURNKEY_ORGANIZATION_ID", "").strip(),
+        turnkey_api_public_key=os.getenv("TURNKEY_API_PUBLIC_KEY", "").strip(),
+        turnkey_sign_with=os.getenv("TURNKEY_SIGN_WITH", "").strip(),
     )
