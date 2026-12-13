@@ -41,7 +41,7 @@ def get_redis_client() -> redis.Redis:
 
 
 def init_db() -> None:
-    """Create database tables and ensure Phase 2 audit columns exist."""
+    """Create database tables and ensure Phase 2/Phase 4 columns exist."""
     engine = get_engine()
     Base.metadata.create_all(bind=engine)
     with engine.begin() as conn:
@@ -55,6 +55,18 @@ def init_db() -> None:
             text(
                 "ALTER TABLE audit_logs "
                 "ADD COLUMN IF NOT EXISTS simulation_summary JSON"
+            )
+        )
+        conn.execute(
+            text(
+                "ALTER TABLE audit_logs "
+                "ALTER COLUMN decision TYPE VARCHAR(32)"
+            )
+        )
+        conn.execute(
+            text(
+                "ALTER TABLE agent_policies "
+                "ADD COLUMN IF NOT EXISTS hitl_threshold_usd NUMERIC(18, 6)"
             )
         )
 

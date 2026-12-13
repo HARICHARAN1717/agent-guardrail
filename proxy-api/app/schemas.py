@@ -1,8 +1,9 @@
 """Strict Pydantic schemas and deterministic hex validators for proxy-api."""
 
 import re
+from datetime import datetime
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -35,6 +36,7 @@ class PolicyUpsertRequest(BaseModel):
     agent_id: str = Field(..., min_length=1, max_length=128)
     max_tx_usd: Decimal = Field(..., ge=Decimal("0"))
     max_daily_usd: Decimal = Field(..., ge=Decimal("0"))
+    hitl_threshold_usd: Decimal | None = Field(default=None, ge=Decimal("0"))
     allowed_contracts: list[str] = Field(default_factory=list)
     allowed_selectors: list[str] = Field(default_factory=list)
     max_tx_per_minute: int = Field(..., ge=1)
@@ -45,6 +47,13 @@ class PolicyUpsertRequest(BaseModel):
     def _ensure_finite_decimal(cls, value: Decimal) -> Decimal:
         if not value.is_finite():
             raise ValueError("Spend cap must be a finite decimal")
+        return value
+
+    @field_validator("hitl_threshold_usd")
+    @classmethod
+    def _ensure_finite_hitl(cls, value: Decimal | None) -> Decimal | None:
+        if value is not None and not value.is_finite():
+            raise ValueError("HITL threshold must be a finite decimal")
         return value
 
     @field_validator("allowed_contracts")
@@ -66,9 +75,23 @@ class PolicyResponse(BaseModel):
     agent_id: str
     max_tx_usd: Decimal
     max_daily_usd: Decimal
+    hitl_threshold_usd: Decimal | None = None
     allowed_contracts: list[str]
     allowed_selectors: list[str]
     max_tx_per_minute: int
+    is_frozen: bool
+
+
+class PolicyWithSpendResponse(PolicyResponse):
+    """Policy summary enriched with live 24-hour rolling USD spend."""
+
+    daily_spent_usd: Decimal
+
+
+class FreezeResponse(BaseModel):
+    """Kill-switch freeze/unfreeze response."""
+
+    agent_id: str
     is_frozen: bool
 
 
@@ -111,7 +134,7 @@ class EvaluateIntentRequest(BaseModel):
 class EvaluateIntentResponse(BaseModel):
     """Deterministic evaluation result backed by an immutable audit record."""
 
-    decision: Literal["ALLOW", "BLOCK"]
+    decision: Literal["ALLOW", "BLOCK", "PENDING_APPROVAL"]
     reason: str
     audit_id: str
 
@@ -146,7 +169,70 @@ class SignedTxSchema(BaseModel):
 class ExecuteIntentResponse(BaseModel):
     """Execution gate response combining audit decision and optional signed tx."""
 
-    decision: Literal["ALLOW", "BLOCK"]
+    decision: Literal["ALLOW", "BLOCK", "PENDING_APPROVAL"]
     reason: str
     audit_id: str
     signed_tx: SignedTxSchema | None = None
+
+
+class AuditLogResponse(BaseModel):
+    """Serialized immutable audit log entry."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    timestamp: datetime
+    agent_id: str
+    chain_id: int
+    to_address: str
+    value_usd: Decimal
+    data: str
+    reasoning: str
+    decision: str
+    reason: str
+    simulation_status: str
+    simulation_summary: dict[str, Any] | None = None
+
+
+class AuditLogListResponse(BaseModel):
+    """Paginated audit log query response."""
+
+    items: list[AuditLogResponse]
+    total: int
+    limit: int
+    offset: int
+
+
+class PendingApprovalResponse(BaseModel):
+    """Pending HITL approval combined with original evaluation details."""
+
+    audit_id: str
+    agent_id: str
+    status: str
+    created_at: datetime
+    chain_id: int
+    to_address: str
+    value_usd: Decimal
+    data: str
+    reasoning: str
+    reason: str
+    simulation_status: str
+    simulation_summary: dict[str, Any] | None = None
+
+
+class ApprovalResolveRequest(BaseModel):
+    """Operator action resolving a pending HITL approval."""
+
+    action: Literal["APPROVE", "REJECT"]
+    note: str | None = None
+
+
+class ApprovalResolveResponse(BaseModel):
+    """Result of resolving a pending HITL approval."""
+
+    audit_id: str
+    agent_id: str
+    status: Literal["APPROVED", "REJECTED"]
+    decision: Literal["ALLOW", "BLOCK"]
+    resolution_audit_id: str
+    resolved_at: datetime

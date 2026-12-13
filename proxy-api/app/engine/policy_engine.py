@@ -1,4 +1,4 @@
-"""Deterministic fail-closed policy engine and Phase 2 simulation pipeline."""
+"""Deterministic fail-closed policy engine, simulation pipeline, and HITL escalation."""
 
 import time
 import uuid
@@ -8,7 +8,8 @@ from typing import Any
 import redis
 from sqlalchemy.orm import Session
 
-from app.db.models import AgentPolicy, AuditLog
+from app.db.models import AgentPolicy, AuditLog, PendingApproval
+from app.notifications.webhook import WebhookNotifier, get_notifier
 from app.schemas import EvaluateIntentRequest, EvaluateIntentResponse
 from app.simulator import get_simulator
 from app.simulator.base import SimulationUnavailableError, TransactionSimulator
@@ -33,6 +34,35 @@ def spend_key(agent_id: str) -> str:
 def velocity_key(agent_id: str) -> str:
     """Redis sorted-set key tracking 60s transaction attempt velocity."""
     return f"guardrail:velocity:{agent_id}"
+
+
+def get_rolling_24h_spend(
+    redis_client: redis.Redis,
+    agent_id: str,
+    now_ms: int | None = None,
+) -> Decimal:
+    """Prune expired entries and return cumulative approved 24h USD spend."""
+    ts_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    s_key = spend_key(agent_id)
+    redis_client.zremrangebyscore(s_key, "-inf", ts_ms - _DAILY_WINDOW_MS)
+    active_entries = redis_client.zrange(s_key, 0, -1)
+    return sum(
+        (Decimal(item.rsplit(":", 1)[1]) for item in active_entries),
+        Decimal("0"),
+    )
+
+
+def record_approved_spend(
+    redis_client: redis.Redis,
+    agent_id: str,
+    value_usd: Decimal,
+    now_ms: int | None = None,
+) -> None:
+    """Record an approved USD spend entry in the 24h rolling Redis window."""
+    ts_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    s_key = spend_key(agent_id)
+    redis_client.zadd(s_key, {f"{uuid.uuid4()}:{value_usd}": ts_ms})
+    redis_client.expire(s_key, _DAILY_WINDOW_SECONDS)
 
 
 def _persist_audit_log(
@@ -63,7 +93,7 @@ def _persist_audit_log(
 
 
 class PolicyEngine:
-    """Evaluates transaction intents through Phase 1 rules and Phase 2 simulation."""
+    """Evaluates transaction intents through Phase 1, Phase 2, and HITL escalation."""
 
     def evaluate_intent(
         self,
@@ -71,6 +101,7 @@ class PolicyEngine:
         db: Session,
         redis_client: redis.Redis,
         simulator: TransactionSimulator | None = None,
+        notifier: WebhookNotifier | None = None,
     ) -> EvaluateIntentResponse:
         """Evaluate an intent in strict fail-closed order and persist an audit log."""
         policy = db.get(AgentPolicy, intent.agent_id)
@@ -133,12 +164,8 @@ class PolicyEngine:
 
         # 4. Rolling 24-Hour Spend Cap
         now_ms = int(time.time() * 1000)
-        s_key = spend_key(intent.agent_id)
-        redis_client.zremrangebyscore(s_key, "-inf", now_ms - _DAILY_WINDOW_MS)
-        active_entries = redis_client.zrange(s_key, 0, -1)
-        current_24h_spend = sum(
-            (Decimal(item.rsplit(":", 1)[1]) for item in active_entries),
-            Decimal("0"),
+        current_24h_spend = get_rolling_24h_spend(
+            redis_client, intent.agent_id, now_ms=now_ms
         )
         max_daily_usd = Decimal(policy.max_daily_usd)
         projected_spend = current_24h_spend + intent.value_usd
@@ -159,18 +186,23 @@ class PolicyEngine:
         pipe.expire(v_key, _VELOCITY_WINDOW_SECONDS)
         _, _, attempt_count, _ = pipe.execute()
 
+        active_notifier = notifier if notifier is not None else get_notifier()
+
         if attempt_count > policy.max_tx_per_minute:
             redis_client.set(freeze_key(intent.agent_id), "1")
             policy.is_frozen = True
-            return self._block(
+            freeze_reason = (
+                f"Velocity circuit breaker triggered "
+                f"({attempt_count} > {policy.max_tx_per_minute} tx/min); agent frozen"
+            )
+            resp = self._block(
                 db,
                 intent,
-                (
-                    f"Velocity circuit breaker triggered "
-                    f"({attempt_count} > {policy.max_tx_per_minute} tx/min); agent frozen"
-                ),
+                freeze_reason,
                 simulation_status="SKIPPED",
             )
+            active_notifier.notify_freeze(agent_id=intent.agent_id, reason=freeze_reason)
+            return resp
 
         # 6. Phase 2: Pre-Execution Transaction Simulation & Exploit Detection
         active_simulator = simulator if simulator is not None else get_simulator()
@@ -204,9 +236,52 @@ class PolicyEngine:
                 simulation_summary=sim_summary,
             )
 
-        # 7. Approved: record USD spend in rolling 24h window and persist ALLOW audit log
-        redis_client.zadd(s_key, {f"{uuid.uuid4()}:{intent.value_usd}": now_ms})
-        redis_client.expire(s_key, _DAILY_WINDOW_SECONDS)
+        # 7. Human-in-the-Loop (HITL) Escalation Check
+        if policy.hitl_threshold_usd is not None and intent.value_usd > Decimal(
+            policy.hitl_threshold_usd
+        ):
+            hitl_reason = (
+                f"Transaction value ${intent.value_usd} exceeds HITL threshold "
+                f"of ${Decimal(policy.hitl_threshold_usd)}; awaiting operator approval"
+            )
+            entry = AuditLog(
+                agent_id=intent.agent_id,
+                chain_id=intent.chain_id,
+                to_address=intent.to.lower(),
+                value_usd=intent.value_usd,
+                data=intent.data.lower(),
+                reasoning=intent.reasoning,
+                decision="PENDING_APPROVAL",
+                reason=hitl_reason,
+                simulation_status="PASSED",
+                simulation_summary=sim_summary,
+            )
+            db.add(entry)
+            db.flush()
+            db.add(
+                PendingApproval(
+                    audit_id=entry.id,
+                    agent_id=intent.agent_id,
+                    status="PENDING",
+                )
+            )
+            db.commit()
+            db.refresh(entry)
+            active_notifier.notify_hitl_escalation(
+                agent_id=intent.agent_id,
+                audit_id=entry.id,
+                to_address=intent.to.lower(),
+                value_usd=intent.value_usd,
+                reasoning=intent.reasoning,
+            )
+            return EvaluateIntentResponse(
+                decision="PENDING_APPROVAL",
+                reason=hitl_reason,
+                audit_id=entry.id,
+            )
+
+        # 8. Approved: record USD spend in rolling 24h window and persist ALLOW audit log
+        record_approved_spend(redis_client, intent.agent_id, intent.value_usd, now_ms=now_ms)
         return self._allow(
             db,
             intent,

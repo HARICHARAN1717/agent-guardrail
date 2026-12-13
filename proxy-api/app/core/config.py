@@ -28,6 +28,10 @@ def _require_env(name: str) -> str:
     return value
 
 
+def _parse_csv(raw: str) -> tuple[str, ...]:
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
 @dataclass(frozen=True)
 class Settings:
     """Runtime settings loaded strictly from environment variables."""
@@ -47,6 +51,10 @@ class Settings:
     turnkey_organization_id: str
     turnkey_api_public_key: str
     turnkey_sign_with: str
+    cors_origins: tuple[str, ...]
+    slack_webhook_url: str
+    telegram_bot_token: str
+    telegram_chat_id: str
 
 
 @lru_cache(maxsize=1)
@@ -69,4 +77,10 @@ def get_settings() -> Settings:
         turnkey_organization_id=os.getenv("TURNKEY_ORGANIZATION_ID", "").strip(),
         turnkey_api_public_key=os.getenv("TURNKEY_API_PUBLIC_KEY", "").strip(),
         turnkey_sign_with=os.getenv("TURNKEY_SIGN_WITH", "").strip(),
+        cors_origins=_parse_csv(
+            os.getenv("CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000")
+        ),
+        slack_webhook_url=os.getenv("SLACK_WEBHOOK_URL", "").strip(),
+        telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
+        telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", "").strip(),
     )

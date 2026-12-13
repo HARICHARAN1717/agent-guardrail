@@ -10,6 +10,7 @@ from web3 import Web3
 
 from app.db.session import get_db, get_redis
 from app.engine.policy_engine import PolicyEngine
+from app.notifications.webhook import WebhookNotifier, get_notifier
 from app.schemas import (
     EvaluateIntentRequest,
     EvaluateIntentResponse,
@@ -71,10 +72,11 @@ def evaluate_intent(
     db: Session = Depends(get_db),
     redis_client: redis.Redis = Depends(get_redis),
     simulator: TransactionSimulator = Depends(get_simulator),
+    notifier: WebhookNotifier = Depends(get_notifier),
 ) -> EvaluateIntentResponse:
     """Evaluate a proposed transaction intent through policy rules and simulation."""
     return _policy_engine.evaluate_intent(
-        payload, db, redis_client, simulator=simulator
+        payload, db, redis_client, simulator=simulator, notifier=notifier
     )
 
 
@@ -85,14 +87,15 @@ def execute_intent(
     redis_client: redis.Redis = Depends(get_redis),
     simulator: TransactionSimulator = Depends(get_simulator),
     signer: TransactionSigner = Depends(get_signer),
+    notifier: WebhookNotifier = Depends(get_notifier),
 ) -> ExecuteIntentResponse:
     """Evaluate an intent through Phase 1 + Phase 2 and sign only if ALLOWed."""
     eval_result = _policy_engine.evaluate_intent(
-        payload, db, redis_client, simulator=simulator
+        payload, db, redis_client, simulator=simulator, notifier=notifier
     )
     if eval_result.decision != "ALLOW":
         return ExecuteIntentResponse(
-            decision="BLOCK",
+            decision=eval_result.decision,
             reason=eval_result.reason,
             audit_id=eval_result.audit_id,
             signed_tx=None,
