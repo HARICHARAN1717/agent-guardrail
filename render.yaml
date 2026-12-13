@@ -1,0 +1,60 @@
+databases:
+  - name: guardrail-postgres
+    plan: free
+    databaseName: guardrail
+    user: guardrail
+
+services:
+  - type: keyvalue
+    name: guardrail-redis
+    plan: free
+    ipAllowList: []
+
+  - type: web
+    name: guardrail-proxy-api
+    runtime: docker
+    dockerfilePath: ./proxy-api/Dockerfile
+    dockerContext: ./proxy-api
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: guardrail-postgres
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: guardrail-redis
+          property: connectionString
+      - key: SIMULATOR_PROVIDER
+        value: tenderly
+      - key: TENDERLY_ACCESS_KEY
+        sync: false
+      - key: TENDERLY_ACCOUNT
+        sync: false
+      - key: TENDERLY_PROJECT
+        sync: false
+      - key: SIGNER_PROVIDER
+        value: aws_kms
+      - key: AWS_KMS_KEY_ID
+        sync: false
+      - key: AWS_REGION
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: SLACK_WEBHOOK_URL
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false
+
+  - type: web
+    name: guardrail-dashboard
+    runtime: docker
+    dockerfilePath: ./dashboard/Dockerfile
+    dockerContext: ./dashboard
+    healthCheckPath: /
+    envVars:
+      - key: NEXT_PUBLIC_PROXY_API_URL
+        sync: false
