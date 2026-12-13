@@ -1,0 +1,118 @@
+name: Security & Build CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  proxy-api:
+    name: Proxy API Policy, Simulator & Signer Tests
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: guardrail
+          POSTGRES_PASSWORD: guardrail_ci_password
+          POSTGRES_DB: guardrail
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U guardrail -d guardrail"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install proxy-api dependencies
+        run: pip install -r proxy-api/requirements.txt
+
+      - name: Run proxy-api pytest suite
+        working-directory: proxy-api
+        env:
+          DATABASE_URL: postgresql://guardrail:guardrail_ci_password@localhost:5432/guardrail
+          REDIS_URL: redis://localhost:6379/0
+          SIGNER_PROVIDER: local_ephemeral
+          SIMULATOR_PROVIDER: anvil
+        run: pytest -v
+
+  sdk-python:
+    name: Python SDK Unit Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install sdk-python
+        run: pip install -e "./sdk-python[dev]"
+
+      - name: Run sdk-python pytest suite
+        working-directory: sdk-python
+        run: pytest -v
+
+  contracts:
+    name: Foundry Smart Contract Unit, Fuzz & Invariant Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+
+      - name: Run forge test
+        working-directory: contracts
+        run: forge test -vvv
+
+  dashboard-and-sdk-ts:
+    name: Dashboard & TypeScript SDK Build and Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Build and lint Admin Dashboard
+        working-directory: dashboard
+        run: |
+          npm ci
+          npm run build
+          npm run lint
+
+      - name: Build and test TypeScript SDK
+        working-directory: sdk-ts
+        run: |
+          npm install
+          npm run build
+          npm test

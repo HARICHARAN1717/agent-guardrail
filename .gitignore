@@ -18,9 +18,10 @@ htmlcov/
 .mypy_cache/
 .ruff_cache/
 
-# Node.js / Next.js
+# Node.js / Next.js / TypeScript SDK
 node_modules/
 .next/
+dist/
 dashboard/out/
 .vercel/
 npm-debug.log*
